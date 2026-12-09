@@ -4,12 +4,11 @@ import { Filter } from "../filters/Filter";
 import { Matrix } from "../maths/Matrix";
 import { Point } from "../maths/Point";
 import { Rectangle } from "../maths/Rectangle";
-import { HTMLCanvas } from "../resource/HTMLCanvas";
 import { Texture } from "../resource/Texture";
 import { Handler } from "../utils/Handler";
 import { Graphics } from "./Graphics";
 import { Node } from "./Node";
-import { RepaintFlag, SpriteConst, SubPassFlag, TransformKind } from "./SpriteConst";
+import { PixelSnapMode, RepaintFlag, SpriteConst, SubPassFlag, TransformKind } from "./SpriteConst";
 import { RenderTexture2D } from "../resource/RenderTexture2D";
 import { Event } from "../events/Event";
 import { DragSupport } from "../utils/DragSupport";
@@ -239,6 +238,10 @@ export class Sprite extends Node {
     _maskParent: Sprite;
     private _cacheAsBmp: boolean = false;
     private _layer: number = 0;
+
+    private _pixelSnap: PixelSnapMode = PixelSnapMode.Inherit;
+    // Keep Inherit unresolved here so the project default can be read without walking ancestors.
+    private _pixelSnapInherited: PixelSnapMode = PixelSnapMode.Inherit;
 
     /** @internal */
     declare _children: Sprite[];
@@ -973,6 +976,70 @@ export class Sprite extends Node {
         this.repaint();
     }
 
+    /**
+     * @en Pixel alignment for Graphics images and text. Inherit the nearest ancestor override or Config.pixelSnap.
+     * Use PixelSnapMode.Off on an animation container for smooth subpixel motion. Only rendering is adjusted;
+     * coordinates, layout and hit testing retain their original precision.
+     * @zh Graphics 图片和文字的像素对齐模式。继承最近祖先的设置，无覆盖时使用项目默认值。动画容器可设为 PixelSnapMode.Off。
+     * 只调整绘制位置，不修改坐标、布局或命中测试。旋转、斜切和非整数缩放不保证所有边缘像素完美。
+     */
+    get pixelSnap(): PixelSnapMode {
+        return this._pixelSnap;
+    }
+
+    set pixelSnap(value: PixelSnapMode) {
+        if (value !== PixelSnapMode.Inherit && value !== PixelSnapMode.On && value !== PixelSnapMode.Off)
+            value = PixelSnapMode.Inherit;
+        if (this._pixelSnap === value)
+            return;
+        this._pixelSnap = value;
+        this._updatePixelSnapInherited(value === PixelSnapMode.Inherit
+            ? (this._parent instanceof Sprite ? this._parent._pixelSnapInherited : PixelSnapMode.Inherit) : value);
+    }
+
+    /** @internal Resolved in O(1); UI2 internal Text nodes inherit through the real Sprite tree. */
+    get _resolvedPixelSnap(): boolean {
+        return this._pixelSnapInherited === PixelSnapMode.Inherit ? Config.pixelSnap : this._pixelSnapInherited === PixelSnapMode.On;
+    }
+
+    private _updatePixelSnapInherited(value: PixelSnapMode, notifyParents: boolean = true): void {
+        if (this._pixelSnapInherited === value)
+            return;
+        const previous = this._resolvedPixelSnap;
+        this._pixelSnapInherited = value;
+        this._struct?.setPixelSnapMode?.(value);
+        this._subStruct?.setPixelSnapMode?.(value);
+        if (previous !== this._resolvedPixelSnap) {
+            // Live passes already update every drawn handle. Only flattened content must be redrawn;
+            // do not enqueue ordinary Graphics updates, dirty transforms or rebuild live batches.
+            const pass = this._struct?.pass;
+            if (pass?.renderTexture)
+                pass.repaint = true;
+            if (this._oriRenderPass?.enable)
+                this._oriRenderPass.repaint = true;
+            if (notifyParents)
+                this._invalidatePixelSnapParentCaches();
+            else if (this._maskParent)
+                this._maskParent._invalidatePixelSnapParentCaches();
+        }
+        for (let i = 0, n = this.numChildren; i < n; i++) {
+            const child = this.getChildAt(i);
+            // An explicit override shields its entire subtree from this ancestor's change.
+            if (child instanceof Sprite && child._pixelSnap === PixelSnapMode.Inherit)
+                child._updatePixelSnapInherited(value, false);
+        }
+    }
+
+    private _invalidatePixelSnapParentCaches(): void {
+        for (let node: Sprite = this; node; node = node._parent) {
+            if (node._oriRenderPass?.enable)
+                node._oriRenderPass.repaint = true;
+            // A mask may also belong to a separate display subtree; invalidate both consumers.
+            if (node._maskParent)
+                node._maskParent._invalidatePixelSnapParentCaches();
+        }
+    }
+
     /** @internal */
     _setManualRender(value: boolean): void {
         if (value === this._manualRender) return;
@@ -1486,10 +1553,18 @@ export class Sprite extends Node {
     scale(x: number, y: number, speedMode: boolean): this;
     scale(x: number, y: number): this {
         if (this._scaleX !== x || this._scaleY !== y) {
+            const restoreRT = (this._renderType & SpriteConst.DRAW2RT) !== 0
+                && (this._scaleX === 0 || this._scaleY === 0) && x !== 0 && y !== 0;
             this._scaleX = x;
             this._scaleY = y;
 
             this._transChanged(TransformKind.Scale);
+            if (restoreRT && !this._destroyed) {
+                // The cached offsets may have been computed from a singular world matrix.
+                this.setSubpassFlag(SubPassFlag.RenderTexture);
+                if (this._mask && this._mask.transform)
+                    this._mask.setSubpassFlag(SubPassFlag.RenderTexture);
+            }
         }
         return this;
     }
@@ -1564,73 +1639,6 @@ export class Sprite extends Node {
             if (this._getBit(NodeFlags.DEMAND_TRANS_EVENT))
                 notifyTransChanged(this);
         }
-    }
-
-    /**
-     * @deprecated
-     * @en Draws the current Sprite to a Canvas and returns an HtmlCanvas object.
-     * The drawing result can be used as an image source to be drawn into other Sprites.
-     * It can also obtain the original image data, send it to the server, or save it as an image to achieve a screenshot effect.
-     * @param canvasWidth The width of the canvas.
-     * @param canvasHeight The height of the canvas.
-     * @param offsetX The X-axis offset for drawing.
-     * @param offsetY The Y-axis offset for drawing.
-     * @returns The HTMLCanvas object.
-     * @zh 绘制当前 Sprite 到 Canvas 上,并返回一个 HtmlCanvas 对象。
-     * 绘制的结果可以当作图片源,再次绘制到其他 Sprite 里面。也可以获取原始图片数据,发给服务器或者保存为图片,从而实现截图效果。
-     * @param canvasWidth 画布宽度。
-     * @param canvasHeight 画布高度。
-     * @param offsetX 绘制的 X 轴偏移量。
-     * @param offsetY 绘制的 Y 轴偏移量。
-     * @returns HTMLCanvas 对象。
-     */
-    drawToCanvas(canvasWidth: number, canvasHeight: number, offsetX: number, offsetY: number): HTMLCanvas {
-        //console.log('drawToCanvas is deprecated, please use drawToTexture');
-        return Sprite.drawToCanvas(this, canvasWidth, canvasHeight, offsetX, offsetY);
-    }
-    /**
-     * @deprecated
-     * @ignore
-     * @en Draws the specified Sprite to a Canvas and returns an HtmlCanvas object.
-     * @param sprite The Sprite to draw.
-     * @param canvasWidth The width of the canvas.
-     * @param canvasHeight The height of the canvas.
-     * @param offsetX The X-axis offset for drawing.
-     * @param offsetY The Y-axis offset for drawing.
-     * @returns The HTMLCanvas object.
-     * @zh 绘制指定的 Sprite 到 Canvas 上,并返回一个 HtmlCanvas 对象。
-     * @param sprite 要绘制的 Sprite。
-     * @param canvasWidth 画布宽度。
-     * @param canvasHeight 画布高度。
-     * @param offsetX 绘制的 X 轴偏移量。
-     * @param offsetY 绘制的 Y 轴偏移量。
-     * @returns HTMLCanvas 对象。
-     */
-    static drawToCanvas(sprite: Sprite, canvasWidth: number, canvasHeight: number, offsetX: number, offsetY: number): HTMLCanvas {
-        // if (arguments.length > 5) {
-        //     throw 'drawToCanvas 接口参数不对'
-        // }
-        let rt = Sprite.drawToRenderTexture2D(sprite, canvasWidth, canvasHeight, offsetX, offsetY, null);
-        var dt = rt.getData(0, 0, canvasWidth, canvasHeight) as Uint8Array;
-        var imgdata = new ImageData(canvasWidth, canvasHeight);;	//创建空的imagedata。因为下面要翻转，所以不直接设置内容
-        //翻转getData的结果。
-        var lineLen = canvasWidth * 4;
-        var dst = imgdata.data;
-        var y = canvasHeight - 1;
-        var off = y * lineLen;
-        var srcoff = 0;
-        for (; y >= 0; y--) {
-            dst.set(dt.subarray(srcoff, srcoff + lineLen), off);
-            off -= lineLen;
-            srcoff += lineLen;
-        }
-        //imgdata.data.set(dt);
-        //画到2d画布上
-        let canv = new HTMLCanvas();
-        canv.size(canvasWidth, canvasHeight);
-        canv.context.putImageData(imgdata, 0, 0);
-        rt.destroy();
-        return canv;
     }
 
     /**
@@ -2500,6 +2508,8 @@ export class Sprite extends Node {
 
         let subStruct = LayaGL.render2DRenderPassFactory.createRenderStruct2D();
         subStruct.owner = this;
+        if (this._pixelSnapInherited !== PixelSnapMode.Inherit)
+            subStruct.setPixelSnapMode?.(this._pixelSnapInherited);
         subStruct.pass = subPass;
 
         this._subStruct = subStruct;
@@ -2662,7 +2672,13 @@ export class Sprite extends Node {
         this._globalTrans._spTransChanged(TransformKind.TRS);
 
         this._setStructParent(value as Sprite, index);
+        // ADDED/onEnable observers must see the new inherited value; REMOVED observers retain
+        // the old parent's value until Node has completed its removal callbacks.
+        if (value && this._pixelSnap === PixelSnapMode.Inherit)
+            this._updatePixelSnapInherited(value instanceof Sprite ? value._pixelSnapInherited : PixelSnapMode.Inherit);
         super._setParent(value, index);
+        if (!value && this._pixelSnap === PixelSnapMode.Inherit)
+            this._updatePixelSnapInherited(PixelSnapMode.Inherit);
 
         this._syncTransParent();
         this._processVisible();
@@ -2694,7 +2710,7 @@ export class Sprite extends Node {
 
     private _checkSubRenderPass() {
         if (this._needUpdateSubpass()) {
-            if (this._subpassUpdateFlag 
+            if (this._subpassUpdateFlag
                 || (this._renderType & SpriteConst.DRAW2RT && (!this._drawOriRT || this._drawOriRT === RenderTexture2D._empty))) {
                 this.setSubpassFlag(SubPassFlag.RenderTexture);
             }

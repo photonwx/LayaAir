@@ -11,6 +11,7 @@ import { GLESRenderElement2D } from "../../../OpenGLESDriver/2DRenderPass/GLESRe
 import { IRenderElement2D } from "../../../DriverDesign/2DRenderPass/IRenderElement2D";
 import { RTRender2DDataHandle } from "./RTRenderDataHandle";
 import { Sprite } from "../../../../display/Sprite";
+import type { PixelSnapMode } from "../../../../display/SpriteConst";
 import { Transform2DStore } from "../../../../display/transform2d/Transform2DStore";
 
 /** @internal conchRTGlobalRenderData 共享块槽位（与 C++ RTGlobalRenderData::Props 一致）。 */
@@ -48,6 +49,8 @@ const enum RTRenderStruct2DSlot {
 const _wm6 = new Float32Array(6);
 
 export class RTGlobalRenderData implements I2DGlobalRenderData {
+   // The native property block stores four bounds. An absent Web cullRect accepts the whole plane.
+   private static readonly _unbounded = new Vector4(-Infinity, Infinity, -Infinity, Infinity);
    _nativeObj: any;
 
    // TS-owned 5-slot block: [0..3]f32 cullRect xyzw, [4]i32 renderLayerMask. C++ lazily reads it.
@@ -60,6 +63,7 @@ export class RTGlobalRenderData implements I2DGlobalRenderData {
       this._buf = new ArrayBuffer(RTGlobalRenderDataSlot.Count * 4);
       this._f32 = new Float32Array(this._buf);
       this._i32 = new Int32Array(this._buf);
+      this.cullRect = null;
       this._i32[RTGlobalRenderDataSlot.renderLayerMask] = -1; // default = all
       this._nativeObj.bindPropertyBuffer(this._buf);
    }
@@ -70,6 +74,7 @@ export class RTGlobalRenderData implements I2DGlobalRenderData {
    }
    set cullRect(value: Vector4) {
       this._cullRect = value;
+      value = value ?? RTGlobalRenderData._unbounded;
       this._f32[RTGlobalRenderDataSlot.cullRectX] = value.x;
       this._f32[RTGlobalRenderDataSlot.cullRectY] = value.y;
       this._f32[RTGlobalRenderDataSlot.cullRectZ] = value.z;
@@ -97,6 +102,10 @@ export class RTRenderStruct2D implements IRenderStruct2D {
    _nativeObj: any;
 
    owner: Sprite;
+
+   setPixelSnapMode(mode: PixelSnapMode): void {
+      this._nativeObj.setPixelSnapMode?.(mode);
+   }
 
    // TS-owned 15-slot property block (see RTRenderStruct2DSlot). C++ reads it directly via a struct
    // overlay (no flush-back). Slots [12..14] are the culling mirror written by C++ for JS to read.

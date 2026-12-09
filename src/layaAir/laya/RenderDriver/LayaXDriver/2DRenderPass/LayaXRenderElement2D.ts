@@ -35,8 +35,7 @@ export class LayaXRenderElement2D implements IRenderElement2D, IRenderStateListe
     _onRenderStateChanged(): void {
         if (!this._nativeObj || !this._subShader) return;
         this._registerRS();
-        // postprocess / blit 等 standalone element 不在 LayaXRender2DPass::doRender
-        // 的 syncRenderState 循环里，必须由 TS 主动触发一次 apply。主 pass element
+        // postprocess / blit 等 standalone element 通过 TS 主动同步渲染状态。主 pass element
         // 每帧会再调一次，但 C++ 有 _cachedRSHandle 去重，不会重复下发。
         this._nativeObj.syncRenderState?.();
     }
@@ -71,6 +70,14 @@ export class LayaXRenderElement2D implements IRenderElement2D, IRenderStateListe
             p(rs?.dstBlendAlpha,       Shader3D.BLEND_DST_ALPHA,      D.dstBlendAlpha),
             p(rs?.blendEquationRGB,    Shader3D.BLEND_EQUATION_RGB,   D.blendEquationRGB),
             p(rs?.blendEquationAlpha,  Shader3D.BLEND_EQUATION_ALPHA, D.blendEquationAlpha));
+    }
+
+    set textureKey(value: number) {
+        this._elem2dI32[2] = value;
+    }
+
+    get textureKey(): number {
+        return this._elem2dI32[2];
     }
 
     // type — 直写共享 Elem2DProps 块（槽 0），零跨界
